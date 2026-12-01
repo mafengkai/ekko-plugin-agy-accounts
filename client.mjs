@@ -99,7 +99,12 @@ export async function mount(root, ctx) {
       state = await ctx.rpc.call('accounts.default', { id })
       renderDefaultSelect()
       const acc = state.accounts.find((a) => a.id === id)
-      say(id ? `默认账号已设为 ${id}${acc?.email ? ` (${acc.email})` : ''}，对所有反重力会话全局生效` : '已清除默认账号')
+      let synced = ''
+      try {
+        const s = await ctx.rpc.call('accounts.sync-runs', {})
+        synced = `；已同步 ${s.linked + s.copied}/${s.dirs} 个反重力会话目录`
+      } catch (e) { synced = `；会话目录同步失败：${e.message}` }
+      say(id ? `默认账号已设为 ${id}${acc?.email ? ` (${acc.email})` : ''}，对所有反重力会话全局生效${synced}` : `已清除默认账号${synced}`)
       await refreshModels()
       const settings = await ctx.rpc.call('settings.get', {})
       if (settings.defaultModel) modelSelect.value = settings.defaultModel
@@ -165,7 +170,7 @@ export async function mount(root, ctx) {
 
   // 1. 默认账号
   wrap.append(el('h2', { textContent: '默认账号' }))
-  wrap.append(el('p', { className: 'hint', textContent: '下拉选择的是全局默认账号，对所有反重力会话立即生效；单个会话里可用 /agy-accounts:account <id> 临时切换。' }))
+  wrap.append(el('p', { className: 'hint', textContent: '下拉选择的是全局默认账号，对所有反重力会话立即生效；切换后会自动把该账号凭据重新同步进内置「反重力」智能体已存在的每个会话目录。单个会话里可用 /agy-accounts:account <id> 临时切换。' }))
   const refreshBtn = el('button', { textContent: '刷新' })
   refreshBtn.onclick = async () => {
     try {
@@ -177,7 +182,17 @@ export async function mount(root, ctx) {
       say('已刷新账号与模型')
     } catch (e) { say(`刷新失败：${e.message}`, true) }
   }
-  wrap.append(el('div', { className: 'line' }, defaultSelect, refreshBtn))
+  // 内置「反重力」智能体的每个会话都有独立 HOME；切完账号若老会话仍用旧账号，点这里强制重指
+  const syncRunsBtn = el('button', { textContent: '同步到已有会话' })
+  syncRunsBtn.onclick = async () => {
+    syncRunsBtn.disabled = true
+    try {
+      const s = await ctx.rpc.call('accounts.sync-runs', {})
+      const bad = s.failed.length ? `，失败 ${s.failed.length} 个：${s.failed[0]}` : ''
+      say(`已把 ${s.defaultAccount || '默认账号'} 的登录同步到 ${s.linked + s.copied}/${s.dirs} 个反重力会话目录${bad}`, s.failed.length > 0)
+    } catch (e) { say(e.message, true) } finally { syncRunsBtn.disabled = false }
+  }
+  wrap.append(el('div', { className: 'line' }, defaultSelect, refreshBtn, syncRunsBtn))
 
   // 2. 账号列表
   wrap.append(el('h2', { textContent: 'Google 账号' }))

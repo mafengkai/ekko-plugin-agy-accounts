@@ -204,6 +204,20 @@
       "required": ["agy", "python", "platform", "oauth"],
       "additionalProperties": false
     },
+    "sessionSyncResult": {
+      "type": "object",
+      "description": "把默认账号 token 同步进内置反重力智能体已有会话目录的结果。",
+      "properties": {
+        "defaultAccount": { "type": "string", "description": "同步使用的默认账号 id。" },
+        "target": { "type": "string", "description": "会话目录 token 指向的全局 token 路径。" },
+        "dirs": { "type": "number", "description": "扫描到的会话目录数量。" },
+        "linked": { "type": "number", "description": "已指向全局 token 的会话目录数量。" },
+        "copied": { "type": "number", "description": "无法建软链时改为写入实体的会话目录数量。" },
+        "failed": { "type": "array", "description": "处理失败的会话目录及原因。", "items": { "type": "string", "description": "失败记录。" } }
+      },
+      "required": ["defaultAccount", "target", "dirs", "linked", "copied", "failed"],
+      "additionalProperties": false
+    },
     "setDefaultModelInput": {
       "type": "object",
       "description": "设置默认模型并同步到所有反重力会话。",
@@ -231,6 +245,7 @@
     "accounts.remove": { "description": "删除账号（默认账号不可删）。", "input": "idInput", "output": "accountList" },
     "accounts.default": { "description": "设置默认账号，空 id 表示清除。", "input": "idInput", "output": "accountList" },
     "accounts.import-global": { "description": "从服务器上的全局 agy 登录导入一个账号。", "input": "empty", "output": "accountList" },
+    "accounts.sync-runs": { "description": "把默认账号 token 重新同步进内置反重力智能体所有已有会话目录。", "input": "empty", "output": "sessionSyncResult" },
     "settings.get": { "description": "读取插件默认设置。", "input": "empty", "output": "settings" },
     "settings.save": { "description": "保存插件默认设置。", "input": "settings", "output": "settings" },
     "models.list": { "description": "读取 agy 模型目录，refresh 为真时重新查询。", "input": "empty", "output": "modelCatalog" },

@@ -44,7 +44,7 @@ const { apply } = await import('../server.mjs')
 apply(ctx)
 
 assert(registrations.agents.has('antigravity'), '注册了 antigravity agent')
-assert([...registrations.rpc.keys()].sort().join(',') === 'accounts.add,accounts.default,accounts.import-global,accounts.list,accounts.remove,accounts.verify,engine.status,models.list,models.set-default,oauth.complete,oauth.start,oauth.status,settings.get,settings.save', 'RPC 全部注册')
+assert([...registrations.rpc.keys()].sort().join(',') === 'accounts.add,accounts.default,accounts.import-global,accounts.list,accounts.remove,accounts.sync-runs,accounts.verify,engine.status,models.list,models.set-default,oauth.complete,oauth.start,oauth.status,settings.get,settings.save', 'RPC 全部注册')
 assert([...registrations.commands.keys()].sort().join(',') === 'account,model', '聊天命令注册')
 
 const agent = registrations.agents.get('antigravity')

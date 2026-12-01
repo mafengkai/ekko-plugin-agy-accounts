@@ -68,7 +68,15 @@ async function engineStatus() {
 function globalGeminiHome() {
   const custom = process.env.AGY_GLOBAL_HOME?.trim()
   if (custom) return custom
+  // 宿主用 HERMES_CODING_AGENT_GLOBAL_HOME 决定「编码智能体的全局 HOME」，内置反重力就读这里；
+  // 插件必须跟着走，否则 token 会写到宿主根本不看的位置。
+  const hostHome = process.env.HERMES_CODING_AGENT_GLOBAL_HOME?.trim()
+  if (hostHome) return path.join(hostHome, '.gemini')
   return path.join(os.homedir(), '.gemini')
+}
+
+function globalTokenPath() {
+  return path.join(globalGeminiHome(), 'antigravity-cli', TOKEN_FILE)
 }
 
 /** 把账号 token 原子写入全局 ~/.gemini/antigravity-cli/antigravity-oauth-token。
@@ -82,6 +90,111 @@ function syncGlobalToken(tokenText) {
   fs.writeFileSync(tmp, tokenText, { mode: 0o600 })
   fs.renameSync(tmp, dst)
   return true
+}
+
+/** 内置「反重力」智能体（宿主 agent id=antigravity）给每个原生会话一个独立 HOME：
+ *  <web-ui>/…/coding-agent/model/<profile>/<provider>/antigravity/runs/<hash>/，
+ *  首次建会话时宿主把全局 ~/.gemini 镜像进去，token 条目正常情况下是软链。
+ *  但一旦这个条目变成实体文件（历史手工写入、agy 自身原子重写、宿主复制降级），
+ *  该会话就被永久钉死在旧账号：宿主 linkOrSkip 见 EEXIST 直接返回，插件只改全局 token 也救不回来。
+ *  所以切换账号时必须把所有已存在会话目录的 token 条目重新指向全局 token。 */
+const WEBUI_HOME_ENV_KEYS = ['HERMES_WEB_UI_HOME', 'HERMES_WEBUI_HOME', 'HERMES_WEB_UI_DATA_DIR', 'HERMES_WEBUI_DATA_DIR']
+
+/** 同一份数据可能同时挂在 ~/.hermes-web-ui 与 ~/.hermes/hermes-web-ui 两个路径下，
+ *  按 (dev, ino) 去重才能得到真实目录数（realpath 对两个挂载点会给出各自路径）。 */
+function inoKey(p) {
+  try { const s = fs.statSync(p, { bigint: true }); return `${s.dev}:${s.ino}` } catch { return null }
+}
+
+function webUiRoots() {
+  const roots = new Set()
+  for (const key of WEBUI_HOME_ENV_KEYS) {
+    const value = (process.env[key] || '').trim()
+    if (value) roots.add(value)
+  }
+  const home = os.homedir()
+  roots.add(path.join(home, '.hermes-web-ui'))
+  roots.add(path.join(home, '.hermes', 'hermes-web-ui'))
+  const out = []
+  const seenIno = new Set()
+  for (const p of roots) {
+    let ok = false
+    try { ok = fs.statSync(p).isDirectory() } catch { ok = false }
+    if (!ok) continue
+    const key = inoKey(p)
+    if (key) { if (seenIno.has(key)) continue; seenIno.add(key) }
+    out.push(p)
+  }
+  return out
+}
+
+/** 在 web-ui 数据目录下找所有 antigravity/runs/<hash> 会话目录（限深、去重、跳过 node_modules）。 */
+function antigravitySessionDirs(maxDepth = 7) {
+  const found = new Set()
+  const seen = new Set()
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return
+    const key = inoKey(dir)
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    let entries
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === 'node_modules' || entry.name === '.git') continue
+      const child = path.join(dir, entry.name)
+      if (entry.name === 'antigravity') {
+        const runsDir = path.join(child, 'runs')
+        let runs = []
+        try { runs = fs.readdirSync(runsDir, { withFileTypes: true }).filter((d) => d.isDirectory()) } catch { /* 没有 runs 目录 */ }
+        for (const run of runs) found.add(path.join(runsDir, run.name))
+        if (runs.length) continue
+      }
+      walk(child, depth + 1)
+    }
+  }
+  for (const root of webUiRoots()) walk(root, 0)
+  return [...found]
+}
+
+/** 把每个会话目录的 token 条目重新指到全局 token；实体文件先备份再替换。 */
+function relinkSessionTokens() {
+  let tokenText = ''
+  const tokenSrc = globalTokenPath()
+  try { tokenText = fs.readFileSync(tokenSrc, 'utf8') } catch { return { ok: false, error: '全局 token 不存在，先同步默认账号', dirs: 0, linked: 0, copied: 0, failed: [] } }
+  const runs = antigravitySessionDirs()
+  let linked = 0
+  let copied = 0
+  const failed = []
+  for (const run of runs) {
+    const cliDir = path.join(run, '.gemini', 'antigravity-cli')
+    const dst = path.join(cliDir, TOKEN_FILE)
+    try {
+      fs.mkdirSync(cliDir, { recursive: true, mode: 0o700 })
+      let stat = null
+      try { stat = fs.lstatSync(dst) } catch { /* 条目还不存在 */ }
+      if (stat?.isSymbolicLink()) {
+        let target = ''
+        try { target = fs.readlinkSync(dst) } catch { target = '' }
+        if (target && path.resolve(cliDir, target) === path.resolve(tokenSrc)) { linked += 1; continue }
+        fs.rmSync(dst, { force: true })
+      } else if (stat) {
+        // 实体文件：留一份备份便于回滚，再换回软链
+        try { fs.copyFileSync(dst, `${dst}.bak.${Date.now()}`, fs.constants.COPYFILE_EXCL) } catch { /* 备份失败不阻塞 */ }
+        fs.rmSync(dst, { force: true })
+      }
+      try {
+        fs.symlinkSync(tokenSrc, dst, 'file')
+        linked += 1
+      } catch (e) {
+        // 某些文件系统不允许软链：退化为写实体文件
+        fs.writeFileSync(dst, tokenText, { mode: 0o600 })
+        copied += 1
+      }
+    } catch (e) {
+      failed.push(`${path.basename(run)}: ${e.message}`)
+    }
+  }
+  return { ok: failed.length === 0, dirs: runs.length, linked, copied, failed, target: tokenSrc }
 }
 
 function run(cmd, args, opts = {}) {
@@ -274,6 +387,11 @@ export function apply(ctx) {
     return value
   }
   accounts.setDefaultValue(readSettings().defaultAccount)
+  // 加载时顺手修一次：历史遗留的实体 token 条目会被钉在旧账号，这里只做重指（不覆盖全局 token）
+  try {
+    const sync = relinkSessionTokens()
+    if (sync.dirs) ctx.log.info(`apply: session tokens checked dirs=${sync.dirs} linked=${sync.linked} copied=${sync.copied}${sync.failed.length ? ` failed=${sync.failed.length}` : ''}`)
+  } catch (e) { ctx.log.warn(`apply: relink session tokens failed: ${e.message}`) }
 
   const snapshot = () => ({ accounts: accounts.list(), defaultAccount: accounts.defaultId() })
   const sessionState = (run) => run.state.session
@@ -347,9 +465,17 @@ export function apply(ctx) {
     const newId = input.id || accounts.defaultId()
     // 同步全局 token：内置「反重力」智能体读全局 ~/.gemini，不读插件账号池，必须跟着切
     const tokenText = accounts.readToken(newId)
-    if (tokenText) {
-      try { syncGlobalToken(tokenText) } catch (e) { ctx.log.warn(`sync global token failed: ${e.message}`) }
+    if (!tokenText) throw new Error(`账号 ${newId} 没有凭据，无法切换`)
+    try {
+      syncGlobalToken(tokenText)
+    } catch (e) {
+      ctx.log.error(`sync global token failed: ${e.message}`)
+      throw new Error(`写全局 token 失败（${globalTokenPath()}）：${e.message}`)
     }
+    // 全局 token 只覆盖新会话；已存在的会话目录若是实体文件就会钉在旧账号，必须逐个重指
+    const sync = relinkSessionTokens()
+    if (sync.failed.length) ctx.log.error(`relink session tokens failed: ${sync.failed.join('; ')}`)
+    else ctx.log.info(`relinked session tokens: dirs=${sync.dirs} linked=${sync.linked} copied=${sync.copied}`)
     // 切换默认账号后，校验当前默认模型是否仍在新账号目录中；不在则回退为空，让 agy 用该账号默认模型
     if (prev.defaultModel) {
       const available = await modelAvailable(newId, prev.defaultModel)
@@ -357,7 +483,23 @@ export function apply(ctx) {
         writeSettings({ ...readSettings(), defaultModel: '' })
       }
     }
+    catalogCache.clear()
     return snapshot()
+  })
+  reg('accounts.sync-runs', async () => {
+    const tokenText = accounts.readToken(accounts.defaultId())
+    if (!tokenText) throw new Error('还没有默认账号凭据')
+    syncGlobalToken(tokenText)
+    const sync = relinkSessionTokens()
+    if (sync.failed.length) ctx.log.error(`relink session tokens failed: ${sync.failed.join('; ')}`)
+    return {
+      defaultAccount: accounts.defaultId(),
+      target: sync.target || globalTokenPath(),
+      dirs: sync.dirs || 0,
+      linked: sync.linked || 0,
+      copied: sync.copied || 0,
+      failed: sync.failed || [],
+    }
   })
   reg('accounts.import-global', async () => {
     const src = path.join(globalGeminiHome(), 'antigravity-cli', TOKEN_FILE)
