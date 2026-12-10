@@ -557,23 +557,53 @@ export function apply(ctx) {
   // ---------- OAuth 授权流程：生成授权链接 + 回填授权码 ----------
   const pluginDir = fileURLToPath(new URL('.', import.meta.url))
   const oauthScript = path.join(pluginDir, 'scripts', 'oauth_pty.py')
-  let oauthSession = null // { stateDir, home }
+  // 多个并发授权会互相覆盖：PKCE 的 code_verifier 只活在生成链接的那个 agy 进程内存里，
+  // 谁后点「获取授权链接」谁就覆盖单例持有者，用户拿旧链接的授权码兑换必然报
+  // invalid_grant / Invalid code verifier。所以这里维护会话表，并在新会话启动时结束旧进程。
+  const oauthSessions = new Map() // sessionId -> { stateDir, home, startedAt }
+  let oauthLatest = ''
 
-  const readOauthStatus = () => {
-    if (!oauthSession) return { state: 'idle', url: '', message: '' }
-    try {
-      const st = JSON.parse(fs.readFileSync(path.join(oauthSession.stateDir, 'status.json'), 'utf8'))
-      return { state: st.state || 'idle', url: st.url || '', message: st.reason || '' }
-    } catch { return { state: 'idle', url: '', message: '' } }
+  const readStatusFile = (stateDir) => {
+    try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'status.json'), 'utf8')) } catch { return null }
   }
-  const waitOauthState = async (want, timeoutMs) => {
+  const screenTail = (stateDir) => {
+    try { return fs.readFileSync(path.join(stateDir, 'screen.txt'), 'utf8').slice(-2000) } catch { return '' }
+  }
+  // 从 agy 的 TUI 画面里捞出真实失败原因（例如 token exchange failed: invalid_grant）
+  const lastScreenError = (stateDir) => {
+    const txt = screenTail(stateDir)
+    const m = /(Got an error|token exchange failed|invalid_grant|invalid authorization|access denied|authentication failed)[^\n]*/i.exec(txt)
+    return m ? m[0].replace(/\s+/g, ' ').trim().slice(0, 240) : ''
+  }
+  const stopOauthSession = (id) => {
+    const s = oauthSessions.get(id)
+    if (!s) return
+    const pid = Number(readStatusFile(s.stateDir)?.agy_pid || 0)
+    if (pid > 0) { try { process.kill(pid, 'SIGKILL') } catch {} }
+    oauthSessions.delete(id)
+    if (oauthLatest === id) oauthLatest = ''
+  }
+  const pickOauthSession = (id) => {
+    const wanted = String(id || '').trim()
+    if (wanted && oauthSessions.has(wanted)) return wanted
+    return oauthLatest && oauthSessions.has(oauthLatest) ? oauthLatest : ''
+  }
+  const describeOauth = (id) => {
+    if (!id) return { sessionId: '', state: 'idle', url: '', message: '' }
+    const s = oauthSessions.get(id)
+    const st = s ? readStatusFile(s.stateDir) : null
+    if (!st) return { sessionId: id, state: 'starting', url: '', message: '授权进程正在启动，稍等…' }
+    return { sessionId: id, state: st.state || 'idle', url: st.url || '', message: st.reason || '' }
+  }
+  const waitOauthState = async (stateDir, want, timeoutMs) => {
     const start = Date.now()
+    let st = null
     while (Date.now() - start < timeoutMs) {
-      const st = readOauthStatus()
-      if (want.includes(st.state)) return st
+      st = readStatusFile(stateDir)
+      if (st && want.includes(st.state)) return st
       await new Promise((r) => setTimeout(r, 500))
     }
-    return readOauthStatus()
+    return readStatusFile(stateDir) || { state: 'error', reason: 'timeout' }
   }
 
   reg('oauth.start', async () => {
@@ -589,12 +619,16 @@ export function apply(ctx) {
     if (!python.ok) {
       return { state: 'error', url: '', message: `未找到可用的 Python 3（需要 pty/fcntl 模块）${python.tried.length ? `：${python.tried.join('；')}` : ''}。请安装 python3，或用环境变量 ${OAUTH_PYTHON_ENV} 指定解释器路径。` }
     }
+    // 旧会话必须彻底结束：它内存里的 code_verifier 与本次链接不匹配，留着只会让用户兑换失败
+    for (const id of [...oauthSessions.keys()]) stopOauthSession(id)
     const ts = Date.now()
-    const stateDir = path.join(ctx.paths.dataDir, 'oauth', String(ts))
-    const home = path.join(ctx.paths.dataDir, 'oauth-home', String(ts))
+    const sessionId = String(ts)
+    const stateDir = path.join(ctx.paths.dataDir, 'oauth', sessionId)
+    const home = path.join(ctx.paths.dataDir, 'oauth-home', sessionId)
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     fs.mkdirSync(home, { recursive: true, mode: 0o700 })
-    oauthSession = { stateDir, home }
+    oauthSessions.set(sessionId, { stateDir, home, startedAt: ts })
+    oauthLatest = sessionId
     let spawnError = ''
     const child = spawn(python.bin, [oauthScript, stateDir, home], {
       detached: true, stdio: 'ignore', env: { ...process.env, AGY_BIN: agyBin(), PYTHONUNBUFFERED: '1' },
@@ -602,59 +636,78 @@ export function apply(ctx) {
     // 必须挂 error 监听：ENOENT/EACCES 会以 unhandled 'error' 事件抛出并杀掉宿主进程。
     child.on('error', (e) => { spawnError = e.message })
     child.unref()
-    const deadline = Date.now() + 20_000
-    let st = readOauthStatus()
+    // 单次请求不要挂太久：反代（Cloudflare/1Panel/EdgeOne）通常 30~60 秒就回 5xx，
+    // 前端改为拿到 sessionId 后轮询 oauth.status 补齐链接。
+    const deadline = Date.now() + 12_000
+    let st = readStatusFile(stateDir)
     while (Date.now() < deadline) {
       if (spawnError) break
-      st = readOauthStatus()
-      if (['url', 'error', 'exited'].includes(st.state)) break
+      st = readStatusFile(stateDir)
+      if (st && ['url', 'error', 'exited'].includes(st.state)) break
       await new Promise((r) => setTimeout(r, 400))
     }
     if (spawnError) {
-      oauthSession = null
+      stopOauthSession(sessionId)
       return { state: 'error', url: '', message: `授权驱动进程启动失败：${spawnError}。可用「导入服务器上的登录」或「粘贴 token 添加」替代。` }
     }
-    if (st.state === 'url') return { state: 'url', url: st.url, message: '请用浏览器打开链接完成 Google 授权，然后把授权码粘贴回来' }
-    if (st.state === 'error' || st.state === 'exited') {
-      return { state: st.state, url: '', message: `${st.message || 'agy 授权进程提前退出'}。可稍后重试，或改用「导入服务器上的登录」「粘贴 token 添加」。` }
+    if (st?.state === 'url') return { sessionId, state: 'url', url: st.url, message: '请用浏览器打开下面的链接完成 Google 授权，然后把授权码粘贴回来（每条链接只能兑换一次）' }
+    if (st?.state === 'error' || st?.state === 'exited') {
+      const detail = lastScreenError(stateDir) || st.reason || 'agy 授权进程提前退出'
+      stopOauthSession(sessionId)
+      return { sessionId, state: st.state, url: '', message: `${detail}。可重试，或改用「导入服务器上的登录」「粘贴 token 添加」。` }
     }
-    return { state: st.state, url: '', message: '授权链接生成超时（20 秒内未拿到 URL）。请重试；若反复超时，改用「导入服务器上的登录」或「粘贴 token 添加」。' }
+    return { sessionId, state: 'starting', url: st?.url || '', message: '授权进程已启动，正在生成授权链接（约 10 秒内自动填入）' }
   })
 
-  reg('oauth.status', async () => readOauthStatus())
+  reg('oauth.status', async (input) => describeOauth(pickOauthSession(input?.sessionId)))
 
   reg('oauth.complete', async (input) => {
-    if (!oauthSession) throw new Error('没有进行中的授权，请先点「获取授权链接」')
+    const id = pickOauthSession(input?.sessionId)
+    if (!id) throw new Error('没有进行中的授权，请先点「获取授权链接」')
+    const session = oauthSessions.get(id)
     const code = String(input.code || '').trim()
     if (!code) throw new Error('授权码不能为空')
-    const cmdDir = path.join(oauthSession.stateDir, 'cmd')
+    const cmdDir = path.join(session.stateDir, 'cmd')
     fs.mkdirSync(cmdDir, { recursive: true })
     fs.writeFileSync(path.join(cmdDir, `${Date.now()}.cmd`), `${code}\r`)
-    const st = await waitOauthState(['success', 'error', 'exited'], 90_000)
+    const st = await waitOauthState(session.stateDir, ['success', 'error', 'exited'], 90_000)
     if (st.state !== 'success') {
-      return { state: st.state, message: st.message || '授权失败或已超时，请重新获取授权链接', accounts: accounts.list(), defaultAccount: accounts.defaultId() }
+      const detail = lastScreenError(session.stateDir)
+      const hint = /code verifier/i.test(detail)
+        ? '。这是 PKCE 校验失败：授权码来自一条已经作废的链接。请重新点「获取授权链接」，用新链接重新授权后再粘贴'
+        : /invalid_grant/i.test(detail)
+          ? '。授权码已被使用、过期，或与当前链接不是同一次授权。请重新点「获取授权链接」再走一遍'
+          : ''
+      stopOauthSession(id)
+      return {
+        sessionId: id,
+        state: st.state || 'error',
+        message: `${detail || st.reason || '授权失败或已超时'}${hint}`,
+        accounts: accounts.list(),
+        defaultAccount: accounts.defaultId(),
+      }
     }
     // 读取隔离 HOME 里的 token 入库
-    const tokenPath = path.join(oauthSession.home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    const tokenPath = path.join(session.home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
     let imported = null
     try {
       const text = fs.readFileSync(tokenPath, 'utf8')
       const token = parseToken(text)
       const email = token.email
-      let id = slugId(email, accounts.ids().length + 1)
-      if (accounts.has(id)) id = `${id}-${accounts.ids().length + 1}`
-      accounts.save(id, text.trim() + '\n', email, token.authMethod)
+      let newId = slugId(email, accounts.ids().length + 1)
+      if (accounts.has(newId)) newId = `${newId}-${accounts.ids().length + 1}`
+      accounts.save(newId, text.trim() + '\n', email, token.authMethod)
       if (!readSettings().defaultAccount) {
-        writeSettings({ ...readSettings(), defaultAccount: id })
+        writeSettings({ ...readSettings(), defaultAccount: newId })
         try { syncGlobalToken(text.trim() + '\n') } catch (e) { ctx.log.warn(`sync global token failed: ${e.message}`) }
       }
-      imported = { id, email }
+      imported = { id: newId, email }
     } catch (e) {
-      oauthSession = null
-      return { state: 'success', message: `授权成功但凭据读取失败：${e.message}`, accounts: accounts.list(), defaultAccount: accounts.defaultId() }
+      stopOauthSession(id)
+      return { sessionId: id, state: 'success', message: `授权成功但凭据读取失败：${e.message}`, accounts: accounts.list(), defaultAccount: accounts.defaultId() }
     }
-    oauthSession = null
-    return { state: 'success', message: `已导入账号 ${imported.id}${imported.email ? ` (${imported.email})` : ''}`, importedId: imported.id, importedEmail: imported.email, accounts: accounts.list(), defaultAccount: accounts.defaultId() }
+    stopOauthSession(id)
+    return { sessionId: id, state: 'success', message: `已导入账号 ${imported.id}${imported.email ? ` (${imported.email})` : ''}`, importedId: imported.id, importedEmail: imported.email, accounts: accounts.list(), defaultAccount: accounts.defaultId() }
   })
 
   // ---------- 聊天命令：会话内切换 ----------

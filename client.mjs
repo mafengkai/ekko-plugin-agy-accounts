@@ -219,14 +219,34 @@ export async function mount(root, ctx) {
     copyOauthBtn.disabled = !url
   }
 
+  let oauthSessionId = ''
+  const waitForOauthUrl = async (sessionId, timeoutMs = 25_000) => {
+    const started = Date.now()
+    while (Date.now() - started < timeoutMs) {
+      const st = await ctx.rpc.call('oauth.status', { sessionId })
+      if (st.state === 'url' && st.url) return st
+      if (st.state === 'error' || st.state === 'exited' || st.state === 'unsupported') return st
+      await new Promise((r) => setTimeout(r, 900))
+    }
+    return { sessionId, state: 'starting', url: '', message: '' }
+  }
+
   startOauthBtn.onclick = async () => {
     try {
       startOauthBtn.disabled = true
       say('正在生成授权链接…')
-      const r = await ctx.rpc.call('oauth.start', {})
-      if (r.state === 'url') {
+      let r = await ctx.rpc.call('oauth.start', {})
+      oauthSessionId = r.sessionId || ''
+      // 宿主/反代不会等太久，链接可能稍后才生成：这里继续轮询补齐
+      if (r.state === 'starting') {
+        r = await waitForOauthUrl(oauthSessionId)
+      }
+      if (r.state === 'url' && r.url) {
         setOauthUrl(r.url)
-        say(r.message || '请在浏览器打开链接授权')
+        say('链接已生成：请在浏览器打开完成 Google 授权，然后把授权码粘贴到下面。每条链接只能兑换一次。')
+      } else if (r.state === 'starting') {
+        setOauthUrl('')
+        say('授权进程还在启动，请再点一次「获取授权链接」，或稍等后重试。', true)
       } else {
         setOauthUrl('')
         say(r.message || '授权流程启动失败', true)
@@ -253,14 +273,19 @@ export async function mount(root, ctx) {
     try {
       submitCodeBtn.disabled = true
       say('正在兑换授权码…')
-      const r = await ctx.rpc.call('oauth.complete', { code })
+      const r = await ctx.rpc.call('oauth.complete', { code, ...(oauthSessionId ? { sessionId: oauthSessionId } : {}) })
       if (r.state === 'success') {
         say(r.message || '已导入账号')
         state = { accounts: r.accounts, defaultAccount: r.defaultAccount }
         renderAccounts(); renderDefaultSelect()
         setOauthUrl('')
         codeInput.value = ''
+        oauthSessionId = ''
       } else {
+        // 失败后再提交同一个授权码没有意义，清掉链接让用户重新获取
+        setOauthUrl('')
+        codeInput.value = ''
+        oauthSessionId = ''
         say(r.message || '授权失败', true)
       }
     } catch (e) { say(e.message, true) } finally { submitCodeBtn.disabled = false }

@@ -2,6 +2,15 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。安装源固定到 commit，升级请在插件中心按仓库地址重装（或等宿主提示更新）。
 
+## 1.4.8 — 修复「添加账号」授权码兑换失败（Invalid code verifier）
+
+- **根因**：OAuth 会话在插件里是单例，每点一次「获取授权链接」都会新起一个 agy 进程并覆盖单例。PKCE 的 `code_verifier` 只活在生成链接的那个进程内存里，把旧链接的授权码回填到新进程必然被 Google 判 `invalid_grant / Invalid code verifier`，表现就是「添加不了账号」。
+- 每次授权生成独立 `sessionId`：`oauth.start` 返回它，`oauth.complete` / `oauth.status` 带上它即可定位到正确的 agy 进程。
+- 启动新授权前先结束上一个 agy 进程，避免验证器打架与僵尸进程堆积。
+- 单次 `oauth.start` 最多等 12 秒，未拿到链接就返回 `starting`，由页面轮询 `oauth.status` 补齐——不再让反代（Cloudflare / 1Panel / EdgeOne）因长请求回 5xx。
+- 兑换失败时透出 agy 原始报错（如 `token exchange failed: invalid_grant`），命中验证器类错误时提示「重新点获取授权链接，用新链接重授权」。
+- 失败后自动清空旧链接与输入框，避免拿已作废的链接反复重试。
+
 ## 1.4.7 — 会话目录统计去重
 
 ### 修复

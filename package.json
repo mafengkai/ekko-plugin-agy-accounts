@@ -1,6 +1,6 @@
 {
   "name": "ekko-plugin-agy-accounts",
-  "version": "1.4.7",
+  "version": "1.4.8",
   "description": "Antigravity (agy) agent with a local Google account pool for Ekko Studio.",
   "author": "mafengkai",
   "license": "MIT",
