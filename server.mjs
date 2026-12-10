@@ -583,16 +583,55 @@ export function apply(ctx) {
     oauthSessions.delete(id)
     if (oauthLatest === id) oauthLatest = ''
   }
+  const pidAlive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
+  // driver_pid 是 oauth_pty.py（真正转发授权码的进程），agy_pid 是它拉起的 TUI。
+  // 少一个都不算活着：只剩 agy 时链接能生成但授权码送不进去。
+  const sessionAlive = (st) => {
+    const d = Number(st?.driver_pid || 0)
+    const a = Number(st?.agy_pid || 0)
+    if (d > 0) return pidAlive(d) && (a <= 0 || pidAlive(a))
+    return a > 0 && pidAlive(a)
+  }
+  // 页面切走/切回、宿主重载都会让内存里的会话表丢失，但授权进程还在跑。
+  // 这里从磁盘把仍然存活的最新会话认回来，用户回来时链接不会凭空消失。
+  const adoptFromDisk = (wantId) => {
+    let names = []
+    try {
+      names = fs.readdirSync(path.join(ctx.paths.dataDir, 'oauth'), { withFileTypes: true })
+        .filter((d) => d.isDirectory()).map((d) => d.name)
+        .filter((n) => /^\d+$/.test(n)).sort((a, b) => Number(b) - Number(a))
+    } catch { return '' }
+    const ordered = wantId ? [wantId, ...names.filter((n) => n !== wantId)] : names
+    for (const id of ordered.slice(0, 10)) {
+      const stateDir = path.join(ctx.paths.dataDir, 'oauth', id)
+      const st = readStatusFile(stateDir)
+      if (!st || !st.url) continue
+      if (!['url', 'starting'].includes(st.state)) continue
+      if (!sessionAlive(st)) continue
+      oauthSessions.set(id, { stateDir, home: path.join(ctx.paths.dataDir, 'oauth-home', id), startedAt: Number(id) })
+      oauthLatest = id
+      return id
+    }
+    return ''
+  }
   const pickOauthSession = (id) => {
     const wanted = String(id || '').trim()
     if (wanted && oauthSessions.has(wanted)) return wanted
-    return oauthLatest && oauthSessions.has(oauthLatest) ? oauthLatest : ''
+    if (!wanted && oauthLatest && oauthSessions.has(oauthLatest)) return oauthLatest
+    return adoptFromDisk(wanted)
   }
   const describeOauth = (id) => {
     if (!id) return { sessionId: '', state: 'idle', url: '', message: '' }
     const s = oauthSessions.get(id)
     const st = s ? readStatusFile(s.stateDir) : null
     if (!st) return { sessionId: id, state: 'starting', url: '', message: '授权进程正在启动，稍等…' }
+    // status.json 是进程写下的快照，进程被杀后不会自更新：这里补一次存活校验，
+    // 否则页面会一直显示一条已经兑换不了的死链接。
+    if (['url', 'starting', 'menu'].includes(st.state)) {
+      if (!sessionAlive(st)) {
+        return { sessionId: id, state: 'expired', url: '', message: '授权进程已退出，这条链接已失效，请重新点「获取授权链接」' }
+      }
+    }
     return { sessionId: id, state: st.state || 'idle', url: st.url || '', message: st.reason || '' }
   }
   const waitOauthState = async (stateDir, want, timeoutMs) => {

@@ -225,7 +225,7 @@ export async function mount(root, ctx) {
     while (Date.now() - started < timeoutMs) {
       const st = await ctx.rpc.call('oauth.status', { sessionId })
       if (st.state === 'url' && st.url) return st
-      if (st.state === 'error' || st.state === 'exited' || st.state === 'unsupported') return st
+      if (['error', 'exited', 'unsupported', 'expired'].includes(st.state)) return st
       await new Promise((r) => setTimeout(r, 900))
     }
     return { sessionId, state: 'starting', url: '', message: '' }
@@ -296,6 +296,24 @@ export async function mount(root, ctx) {
   oauthBox.append(el('div', { className: 'line' }, codeInput, submitCodeBtn))
   wrap.append(oauthBox)
   setOauthUrl('')
+
+  // 切到别的 App 再回来，这个页面会被重建，内存里的链接和 sessionId 会丢。
+  // 授权进程还在服务端跑，所以挂载后主动把当前会话找回来。
+  const restoreOauthSession = async () => {
+    try {
+      const st = await ctx.rpc.call('oauth.status', {})
+      if (st && st.state === 'url' && st.url) {
+        oauthSessionId = st.sessionId || ''
+        setOauthUrl(st.url)
+        say('已找回刚才生成的授权链接，继续在浏览器打开授权即可。链接仍只能用一次。')
+      } else if (st && ['error', 'expired', 'exited'].includes(st.state) && st.sessionId) {
+        oauthSessionId = ''
+        setOauthUrl('')
+        say(`${st.message || '上次授权的链接已失效'}。请重新点「获取授权链接」。`, true)
+      }
+    } catch (e) {}
+  }
+  Promise.resolve().then(restoreOauthSession)
 
   const importBtn = el('button', { className: 'primary', textContent: '导入服务器上的登录' })
   importBtn.onclick = async () => {

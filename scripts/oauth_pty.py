@@ -46,7 +46,8 @@ URL_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\?(?:[^\s]|\n )
 
 
 def write_status(state, url=None, extra=None):
-    payload = {"state": state, "updated": time.time()}
+    # driver_pid 是会话语义的存活锚点：插件重载后要靠它判断这条链接还能不能用
+    payload = {"state": state, "updated": time.time(), "driver_pid": os.getpid()}
     if url:
         payload["url"] = url
     if extra:
