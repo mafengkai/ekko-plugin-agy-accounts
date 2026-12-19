@@ -2,6 +2,15 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。安装源固定到 commit，升级请在插件中心按仓库地址重装（或等宿主提示更新）。
 
+## 1.4.10 — 修复「授权成功但凭据读取失败：ENOENT」
+
+- **根因**：agy 1.5.2x 的登录流程改写 `antigravity-oauth-token-unified`（多带一个 `unified:true` 标记），旧的 `antigravity-oauth-token` 不再生成。插件把 token 路径写死成旧名，于是授权成功后读文件直接 `ENOENT`。
+- 新增 `findTokenIn()`：按 `antigravity-oauth-token` → `antigravity-oauth-token-unified` → `antigravity-oauth-token-unified-session` 依次尝试，跳过 0 字节与无法解析的文件。
+- `oauth.complete` 用它读凭据；找不到时把该目录里实际存在的 token 文件名列进报错，不再只抛裸 ENOENT。
+- 存入账号池与写回全局 token 前统一走 `canonicalTokenText()`：去掉 `unified` 标记，保持旧路径语义（实测 agy 以旧名优先）。
+- `accounts.import-global` 与「同步到已有会话」的全局 token 读取同样支持两种文件名。
+- 账号池落盘统一走 `canonicalTokenText()`，只做换行规范化并**保留 `unified` 标记**（去掉它 agy 会换回旧客户端身份，账号被判 `not eligible`）；标记与文件名无关，legacy 文件名 + `unified:true` 实测可用。
+
 ## 1.4.9 — 切 App 回来不再丢授权链接
 
 - **现象**：生成授权链接后切到别的 App，再回来插件页面被重建，链接和授权会话都没了，只能重新点一遍。

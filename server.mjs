@@ -19,6 +19,10 @@ import { assertContracts, registerRpc, validateModel } from './sdk/harness/contr
 const contract = assertContracts(JSON.parse(readFileSync(new URL('./contracts/plugin.json', import.meta.url), 'utf8')))
 
 const TOKEN_FILE = 'antigravity-oauth-token'
+// agy 1.5.2x 起，登录流程改写 antigravity-oauth-token-unified（多一个 unified:true 标记），
+// 旧的 antigravity-oauth-token 可能根本不会生成。读取时两种都要认，写回时统一用旧名
+// （实测 agy 仍以旧名优先），否则新版本登录后插件会 ENOENT。
+const TOKEN_FILE_CANDIDATES = [TOKEN_FILE, 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session']
 const KEEP_REAL = new Set([TOKEN_FILE, 'settings.json', 'mcp_config.json', 'AGENTS.md', 'skills', 'conversations', 'conversation_summaries.db'])
 
 function agyBin() {
@@ -160,7 +164,11 @@ function antigravitySessionDirs(maxDepth = 7) {
 function relinkSessionTokens() {
   let tokenText = ''
   const tokenSrc = globalTokenPath()
-  try { tokenText = fs.readFileSync(tokenSrc, 'utf8') } catch { return { ok: false, error: '全局 token 不存在，先同步默认账号', dirs: 0, linked: 0, copied: 0, failed: [] } }
+  try { tokenText = fs.readFileSync(tokenSrc, 'utf8') } catch {
+    const found = findTokenIn(path.dirname(tokenSrc))
+    if (!found) return { ok: false, error: '全局 token 不存在，先同步默认账号', dirs: 0, linked: 0, copied: 0, failed: [] }
+    tokenText = found.text
+  }
   const runs = antigravitySessionDirs()
   let linked = 0
   let copied = 0
@@ -250,7 +258,9 @@ class Accounts {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     const file = path.join(dir, TOKEN_FILE)
     const tmp = `${file}.tmp`
-    fs.writeFileSync(tmp, tokenText, { mode: 0o600 })
+    // 统一成旧格式再落盘：账号池是「源」，写全局 token / 建会话 HOME 都从这里取，
+    // 带着 unified 标记到处流转会让 agy 的 token 迁移逻辑难以预料。
+    fs.writeFileSync(tmp, canonicalTokenText(tokenText), { mode: 0o600 })
     fs.renameSync(tmp, file)
     const meta = { ...this.meta(id), email: email || this.meta(id).email || '', auth_method: authMethod || this.meta(id).auth_method || '', updated_at: Date.now() }
     fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2), { mode: 0o600 })
@@ -258,6 +268,30 @@ class Accounts {
   remove(id) {
     fs.rmSync(path.join(this.dir, id), { recursive: true, force: true })
   }
+}
+
+/** 统一 token 文本：只做格式规范化，**绝不能删 unified 标记**。
+ *  实测（agy 1.5.28）：unified 登录拿到的账号丢了这个标记后，agy 会用旧客户端身份，
+ *  直接报 `Client is not eligible for Gemini Code Assist for individuals`，账号等于报废。
+ *  标记与文件名无关：legacy 文件名 + unified:true 仍能被 agy 正确识别。 */
+function canonicalTokenText(text) {
+  const normalized = String(text).replace(/\r\n/g, '\n').trim()
+  return normalized.endsWith('\n') ? normalized : `${normalized}\n`
+}
+
+/** 在某个 antigravity-cli 目录里找可用 token：按候选名依次尝试，跳过 0 字节与无法解析的。 */
+function findTokenIn(cliDir) {
+  for (const name of TOKEN_FILE_CANDIDATES) {
+    const file = path.join(cliDir, name)
+    let text
+    try {
+      if (!fs.statSync(file).size) continue
+      text = fs.readFileSync(file, 'utf8')
+      parseToken(text)
+    } catch { continue }
+    return { file, name, text }
+  }
+  return null
 }
 
 function parseToken(text) {
@@ -502,9 +536,10 @@ export function apply(ctx) {
     }
   })
   reg('accounts.import-global', async () => {
-    const src = path.join(globalGeminiHome(), 'antigravity-cli', TOKEN_FILE)
-    if (!fs.existsSync(src)) throw new Error(`服务器上没有找到全局登录：${src}`)
-    const text = fs.readFileSync(src, 'utf8')
+    const cliDir = path.join(globalGeminiHome(), 'antigravity-cli')
+    const found = findTokenIn(cliDir)
+    if (!found) throw new Error(`服务器上没有找到全局登录：${path.join(cliDir, TOKEN_FILE)}（新版本可能写在 ${TOKEN_FILE_CANDIDATES.slice(1).join(' / ')}）`)
+    const text = found.text
     const token = parseToken(text)
     const email = token.email
     const id = slugId(email, accounts.ids().length + 1)
@@ -726,19 +761,24 @@ export function apply(ctx) {
         defaultAccount: accounts.defaultId(),
       }
     }
-    // 读取隔离 HOME 里的 token 入库
-    const tokenPath = path.join(session.home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    // 读取隔离 HOME 里的 token 入库（新版 agy 可能只写 -unified，见 TOKEN_FILE_CANDIDATES）
+    const cliDir = path.join(session.home, '.gemini', 'antigravity-cli')
     let imported = null
     try {
-      const text = fs.readFileSync(tokenPath, 'utf8')
+      const found = findTokenIn(cliDir)
+      if (!found) {
+        const seen = (() => { try { return fs.readdirSync(cliDir).filter((n) => /token/i.test(n)) } catch { return [] } })()
+        throw new Error(`授权已完成，但 ${cliDir} 下没找到可用 token（现有候选文件：${seen.join('、') || '无'}）。请点「获取授权链接」重走一次`)
+      }
+      const text = found.text
       const token = parseToken(text)
       const email = token.email
       let newId = slugId(email, accounts.ids().length + 1)
       if (accounts.has(newId)) newId = `${newId}-${accounts.ids().length + 1}`
-      accounts.save(newId, text.trim() + '\n', email, token.authMethod)
+      accounts.save(newId, canonicalTokenText(text).trim() + '\n', email, token.authMethod)
       if (!readSettings().defaultAccount) {
         writeSettings({ ...readSettings(), defaultAccount: newId })
-        try { syncGlobalToken(text.trim() + '\n') } catch (e) { ctx.log.warn(`sync global token failed: ${e.message}`) }
+        try { syncGlobalToken(canonicalTokenText(text).trim() + '\n') } catch (e) { ctx.log.warn(`sync global token failed: ${e.message}`) }
       }
       imported = { id: newId, email }
     } catch (e) {
