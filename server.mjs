@@ -23,7 +23,12 @@ const TOKEN_FILE = 'antigravity-oauth-token'
 // 旧的 antigravity-oauth-token 可能根本不会生成。读取时两种都要认，写回时统一用旧名
 // （实测 agy 仍以旧名优先），否则新版本登录后插件会 ENOENT。
 const TOKEN_FILE_CANDIDATES = [TOKEN_FILE, 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session']
-const KEEP_REAL = new Set([TOKEN_FILE, 'settings.json', 'mcp_config.json', 'AGENTS.md', 'skills', 'conversations', 'conversation_summaries.db'])
+// 宿主（Studio 的账号/额度面板）在 agy >= 1.5.30 时只读 -unified 这个文件名（见宿主 uhs/dhs 逻辑，
+// 依据 agy 版本 + antigravity-oauth-token-unified-session 是否存在决定），而插件与 agy 运行时会读旧名。
+// 两个文件一旦内容不同，页面就会出现「显示的是 A 账号、额度也是 A 的，实际生效/默认却是 B」。
+// 所以每次写全局 token 都同时写这两个名字，保持单一事实来源。
+const GLOBAL_TOKEN_MIRRORS = [TOKEN_FILE, 'antigravity-oauth-token-unified']
+const KEEP_REAL = new Set([...GLOBAL_TOKEN_MIRRORS, TOKEN_FILE_CANDIDATES[2], 'settings.json', 'mcp_config.json', 'AGENTS.md', 'skills', 'conversations', 'conversation_summaries.db'])
 
 function agyBin() {
   return process.env.AGY_BIN?.trim() || 'agy'
@@ -83,16 +88,73 @@ function globalTokenPath() {
   return path.join(globalGeminiHome(), 'antigravity-cli', TOKEN_FILE)
 }
 
+/** 默认账号的邮箱（用于判断哪份 token 才是「该显示的人」）。 */
+function defaultAccountEmail(accounts) {
+  try {
+    const id = accounts.defaultId()
+    const email = id ? String(accounts.meta(id).email || '') : ''
+    if (email) return email
+    const token = id ? parseToken(accounts.readToken(id)) : null
+    return token?.email || ''
+  } catch { return '' }
+}
+
+/** 全局 token 的两个镜像文件名（旧名 / -unified）必须内容一致：宿主读 -unified（agy >= 1.5.30），
+ *  字段同时说明：agy 1.6.x 只要 HOME 里存在 `antigravity-oauth-token-unified-session`，
+ *  就只认 `-unified` 文件，只留旧名会被判「未登录」。所以两份都要写齐。
+ *  不一致时优先选「默认账号邮箱」那份，其次取到期时间最新的，再写齐两份。 */
+function healGlobalTokenMirrors(accounts) {
+  const cliDir = path.join(globalGeminiHome(), 'antigravity-cli')
+  const texts = GLOBAL_TOKEN_MIRRORS.map((name) => {
+    try { return fs.readFileSync(path.join(cliDir, name), 'utf8').trim() } catch { return '' }
+  })
+  const present = texts.filter(Boolean)
+  if (!present.length) return false
+  if (present.length === GLOBAL_TOKEN_MIRRORS.length && new Set(present).size === 1) return false
+  // 同一账号的两份只是新旧不同：取最新（agy 刷新后只重写其中一个文件）
+  const emails = new Set(present.map((t) => { try { return parseToken(t).email } catch { return '' } }))
+  const fresh = findTokenIn(cliDir)
+  let chosen = ''
+  if (emails.size === 1) {
+    chosen = fresh?.text || present[0]
+  } else {
+    // 两份属于不同账号：以「默认账号」为准，不然后台显示的是 A、实际用的是 B
+    const wantEmail = accounts ? defaultAccountEmail(accounts) : ''
+    if (wantEmail) {
+      for (const text of present) {
+        try { if (parseToken(text).email === wantEmail) { chosen = text; break } } catch { /* 跳过坏文件 */ }
+      }
+    }
+    if (!chosen) chosen = fresh?.text || present[0]
+  }
+  syncGlobalToken(chosen)
+  return true
+}
+
+/** 用一次 `agy models` 让 agy 把过期的 access token 换成新的并落盘，然后把两份镜像对齐。
+ *  刚切账号时 pool 里的凭据可能已过期，不预热的话宿主面板会直接显示「已过期 / 额度不可用」。 */
+async function warmGlobalToken(runAgy) {
+  const home = path.dirname(globalGeminiHome())
+  try { await runAgy(home) } catch { /* 预热失败不影响切换 */ }
+  try { healGlobalTokenMirrors(null) } catch { /* 忽略 */ }
+}
+
 /** 把账号 token 原子写入全局 ~/.gemini/antigravity-cli/antigravity-oauth-token。
  *  内置「反重力」智能体（agent id=antigravity）直接读这个全局 token，不走插件账号池；
  *  若不把默认账号 token 同步过去，切换默认账号对内置智能体不生效，会继续用旧账号导致模型错配。 */
 function syncGlobalToken(tokenText) {
   const cliDir = path.join(globalGeminiHome(), 'antigravity-cli')
   fs.mkdirSync(cliDir, { recursive: true, mode: 0o700 })
-  const dst = path.join(cliDir, TOKEN_FILE)
-  const tmp = `${dst}.tmp`
-  fs.writeFileSync(tmp, tokenText, { mode: 0o600 })
-  fs.renameSync(tmp, dst)
+  const text = canonicalTokenText(tokenText)
+  // 同时写旧名与 -unified：agy 与宿主各读各的，内容必须一致，否则账号/额度显示会对不上
+  for (const name of GLOBAL_TOKEN_MIRRORS) {
+    const dst = path.join(cliDir, name)
+    // 目标若是悬空软链/目录，先清掉，避免 rename 或写入失败
+    try { if (fs.lstatSync(dst).isSymbolicLink()) fs.rmSync(dst, { force: true }) } catch { /* 不存在 */ }
+    const tmp = `${dst}.tmp`
+    fs.writeFileSync(tmp, text, { mode: 0o600 })
+    fs.renameSync(tmp, dst)
+  }
   return true
 }
 
@@ -175,29 +237,39 @@ function relinkSessionTokens() {
   const failed = []
   for (const run of runs) {
     const cliDir = path.join(run, '.gemini', 'antigravity-cli')
-    const dst = path.join(cliDir, TOKEN_FILE)
     try {
       fs.mkdirSync(cliDir, { recursive: true, mode: 0o700 })
-      let stat = null
-      try { stat = fs.lstatSync(dst) } catch { /* 条目还不存在 */ }
-      if (stat?.isSymbolicLink()) {
-        let target = ''
-        try { target = fs.readlinkSync(dst) } catch { target = '' }
-        if (target && path.resolve(cliDir, target) === path.resolve(tokenSrc)) { linked += 1; continue }
-        fs.rmSync(dst, { force: true })
-      } else if (stat) {
-        // 实体文件：留一份备份便于回滚，再换回软链
-        try { fs.copyFileSync(dst, `${dst}.bak.${Date.now()}`, fs.constants.COPYFILE_EXCL) } catch { /* 备份失败不阻塞 */ }
-        fs.rmSync(dst, { force: true })
+      let dirLinked = 0
+      let dirCopied = 0
+      for (const name of GLOBAL_TOKEN_MIRRORS) {
+        const dst = path.join(cliDir, name)
+        const src = path.join(path.dirname(tokenSrc), name)
+        let linkStat = null
+        try { linkStat = fs.lstatSync(src) } catch { /* 源缺失 */ }
+        const target = linkStat ? src : tokenSrc
+        let stat = null
+        try { stat = fs.lstatSync(dst) } catch { /* 条目还不存在 */ }
+        if (stat?.isSymbolicLink()) {
+          let cur = ''
+          try { cur = fs.readlinkSync(dst) } catch { cur = '' }
+          if (cur && path.resolve(cliDir, cur) === path.resolve(target)) { dirLinked += 1; continue }
+          fs.rmSync(dst, { force: true })
+        } else if (stat) {
+          // 实体文件：留一份备份便于回滚，再换回软链
+          try { fs.copyFileSync(dst, `${dst}.bak.${Date.now()}`, fs.constants.COPYFILE_EXCL) } catch { /* 备份失败不阻塞 */ }
+          fs.rmSync(dst, { force: true })
+        }
+        try {
+          fs.symlinkSync(target, dst, 'file')
+          dirLinked += 1
+        } catch (e) {
+          // 某些文件系统不允许软链：退化为写实体文件
+          fs.writeFileSync(dst, tokenText, { mode: 0o600 })
+          dirCopied += 1
+        }
       }
-      try {
-        fs.symlinkSync(tokenSrc, dst, 'file')
-        linked += 1
-      } catch (e) {
-        // 某些文件系统不允许软链：退化为写实体文件
-        fs.writeFileSync(dst, tokenText, { mode: 0o600 })
-        copied += 1
-      }
+      if (dirLinked === GLOBAL_TOKEN_MIRRORS.length) linked += 1
+      else if (dirCopied > 0) copied += 1
     } catch (e) {
       failed.push(`${path.basename(run)}: ${e.message}`)
     }
@@ -279,8 +351,20 @@ function canonicalTokenText(text) {
   return normalized.endsWith('\n') ? normalized : `${normalized}\n`
 }
 
-/** 在某个 antigravity-cli 目录里找可用 token：按候选名依次尝试，跳过 0 字节与无法解析的。 */
+function tokenExpiryMs(text) {
+  try {
+    const d = JSON.parse(text)
+    const inner = d.token && typeof d.token === 'object' ? d.token : d
+    const ms = Date.parse(inner.expiry || inner.expires_at || '')
+    return Number.isNaN(ms) ? 0 : ms
+  } catch { return 0 }
+}
+
+/** 在某个 antigravity-cli 目录里找可用 token：按候选名依次尝试，跳过 0 字节与无法解析的。
+ *  多个候选同时存在时取「到期时间最新」的那份（agy 刷新时可能只重写其中一个文件名，
+ *  旧的另一份不能盖过新的，否则会读到过期凭据、额度也按旧 token 算）。 */
 function findTokenIn(cliDir) {
+  let best = null
   for (const name of TOKEN_FILE_CANDIDATES) {
     const file = path.join(cliDir, name)
     let text
@@ -289,9 +373,10 @@ function findTokenIn(cliDir) {
       text = fs.readFileSync(file, 'utf8')
       parseToken(text)
     } catch { continue }
-    return { file, name, text }
+    const score = tokenExpiryMs(text) || fs.statSync(file).mtimeMs
+    if (!best || score > best.score) best = { file, name, text, score }
   }
-  return null
+  return best ? { file: best.file, name: best.name, text: best.text } : null
 }
 
 function parseToken(text) {
@@ -352,8 +437,12 @@ function prepareHome(runtimeDir, tokenText, workspaceDir) {
   settings.trustedWorkspaces = [...trusted]
   fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), { mode: 0o600 })
   const tokenPath = path.join(cliDir, TOKEN_FILE)
-  fs.rmSync(tokenPath, { force: true })
-  fs.writeFileSync(tokenPath, tokenText, { mode: 0o600 })
+  const unifiedMirrorPath = path.join(cliDir, 'antigravity-oauth-token-unified')
+  const sessionTokenText = canonicalTokenText(tokenText)
+  for (const p of [tokenPath, unifiedMirrorPath]) {
+    fs.rmSync(p, { force: true })
+    fs.writeFileSync(p, sessionTokenText, { mode: 0o600 })
+  }
   return home
 }
 
@@ -423,6 +512,9 @@ export function apply(ctx) {
   accounts.setDefaultValue(readSettings().defaultAccount)
   // 加载时顺手修一次：历史遗留的实体 token 条目会被钉在旧账号，这里只做重指（不覆盖全局 token）
   try {
+    if (healGlobalTokenMirrors(accounts)) ctx.log.info('apply: 全局 token 两份镜像不一致，已按默认账号写齐')
+  } catch (e) { ctx.log.warn(`apply: heal global token mirrors failed: ${e.message}`) }
+  try {
     const sync = relinkSessionTokens()
     if (sync.dirs) ctx.log.info(`apply: session tokens checked dirs=${sync.dirs} linked=${sync.linked} copied=${sync.copied}${sync.failed.length ? ` failed=${sync.failed.length}` : ''}`)
   } catch (e) { ctx.log.warn(`apply: relink session tokens failed: ${e.message}`) }
@@ -471,7 +563,11 @@ export function apply(ctx) {
 
   step('commands+rpc begin')
   // ---------- RPC：设置页 ----------
-  reg('accounts.list', async () => snapshot())
+  reg('accounts.list', async () => {
+    // 设置页每次加载都顺手对齐一次全局 token 镜像（agy 刷新只重写其中一个文件名）
+    try { if (healGlobalTokenMirrors(accounts)) ctx.log.info('accounts.list: 全局 token 镜像已对齐') } catch (e) { ctx.log.warn(`heal global token mirrors failed: ${e.message}`) }
+    return snapshot()
+  })
   reg('engine.status', async () => engineStatus())
   reg('accounts.add', async (input) => {
     const token = parseToken(input.token)
@@ -510,6 +606,8 @@ export function apply(ctx) {
     const sync = relinkSessionTokens()
     if (sync.failed.length) ctx.log.error(`relink session tokens failed: ${sync.failed.join('; ')}`)
     else ctx.log.info(`relinked session tokens: dirs=${sync.dirs} linked=${sync.linked} copied=${sync.copied}`)
+    // 预热：让 agy 刷新一次过期 access token 并把两份镜像写齐，宿主面板才不会显示「已过期」
+    await warmGlobalToken((home) => run(agyBin(), ['models'], { env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 25_000 }))
     // 切换默认账号后，校验当前默认模型是否仍在新账号目录中；不在则回退为空，让 agy 用该账号默认模型
     if (prev.defaultModel) {
       const available = await modelAvailable(newId, prev.defaultModel)
@@ -526,6 +624,7 @@ export function apply(ctx) {
     syncGlobalToken(tokenText)
     const sync = relinkSessionTokens()
     if (sync.failed.length) ctx.log.error(`relink session tokens failed: ${sync.failed.join('; ')}`)
+    await warmGlobalToken((home) => run(agyBin(), ['models'], { env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 25_000 }))
     return {
       defaultAccount: accounts.defaultId(),
       target: sync.target || globalTokenPath(),

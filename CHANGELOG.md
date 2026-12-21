@@ -2,6 +2,17 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。安装源固定到 commit，升级请在插件中心按仓库地址重装（或等宿主提示更新）。
 
+## 1.4.11 — 修复账号/额度显示与实际账号不一致
+
+- **现象**：反重力账号页/额度卡显示的 Google 账号和额度跟下拉里选的默认账号对不上。
+- **根因**：全局 token 有两个文件名。宿主（Studio 账号面板）在 agy ≥ 1.5.30 时只读 `antigravity-oauth-token-unified`；插件过去只写 `antigravity-oauth-token`。两份内容不同（一份是旧账号、一份是另一个账号），于是「显示的是 A 和 A 的额度，实际用的是 B」。
+- `syncGlobalToken()` 现在同时原子写入 `antigravity-oauth-token` 与 `antigravity-oauth-token-unified`，两份永远同源；全局目录里残留的旧 `-unified` 会被覆盖。
+- agy 1.6.x 只要 HOME 里存在 `antigravity-oauth-token-unified-session` 就只认 `-unified` 文件（只留旧名直接报 `Please sign in`）；现在会话 HOME、内置智能体的每个会话目录也都会写齐/重指两个文件名。
+- `findTokenIn()` 在多个候选同时存在时取「到期时间最新」的一份（agy 刷新只重写其中一个文件）。
+- 新增 `healGlobalTokenMirrors()`：插件加载、设置页刷新、`accounts.sync-runs` 时发现两份不一致就写齐；两份属于不同账号时以「默认账号」为准，同一账号只是新旧不同时取到期时间最新的一份。
+- 切换默认账号 / 同步会话时顺手预热一次（跑一次 `agy models`）：账号池里的 access token 往往已过期，不预热宿主面板会直接显示「已过期 / 额度不可用」，预热后 agy 换新 token 落盘并重新对齐镜像。
+- 修复 `accounts.sync-runs` 与「同步到已有会话」的计数（此前每个会话目录的两个文件会被算两次）。
+
 ## 1.4.10 — 修复「授权成功但凭据读取失败：ENOENT」
 
 - **根因**：agy 1.5.2x 的登录流程改写 `antigravity-oauth-token-unified`（多带一个 `unified:true` 标记），旧的 `antigravity-oauth-token` 不再生成。插件把 token 路径写死成旧名，于是授权成功后读文件直接 `ENOENT`。
